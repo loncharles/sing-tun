@@ -50,10 +50,11 @@ func newNFQueueHandler(options nfqueueOptions) (*nfqueueHandler, error) {
 	}, nil
 }
 
-func (h *nfqueueHandler) setVerdict(packetID uint32, verdict int, mark uint32) {
+func (h *nfqueueHandler) setVerdict(packetID uint32, verdict int, mark uint32, existingMark uint32) {
 	var err error
 	if mark != 0 {
-		err = h.nfq.SetVerdictWithOption(packetID, verdict, nfqueue.WithMark(mark))
+		combined := (existingMark &^ AutoRedirectMarkMask) | mark
+		err = h.nfq.SetVerdictWithOption(packetID, verdict, nfqueue.WithMark(combined))
 	} else {
 		err = h.nfq.SetVerdict(packetID, verdict)
 	}
@@ -259,9 +260,16 @@ func (h *nfqueueHandler) handlePacket(attr nfqueue.Attribute) int {
 	packetID := *attr.PacketID
 	payload := *attr.Payload
 
+	// Extract the existing mark on the packet so the verdict-mark write
+	// can preserve high bits (routing_mark) outside AutoRedirectMarkMask.
+	var existingMark uint32
+	if attr.Mark != nil {
+		existingMark = *attr.Mark
+	}
+
 	packet, loaded := parsePreMatchPacket(payload)
 	if !loaded {
-		h.setVerdict(packetID, nfqueue.NfAccept, 0)
+		h.setVerdict(packetID, nfqueue.NfAccept, 0, existingMark)
 		return 0
 	}
 
@@ -277,17 +285,17 @@ func (h *nfqueueHandler) handlePacket(attr nfqueue.Attribute) int {
 	// rules of the chain.
 	switch verdict.Action {
 	case ActionBypass:
-		h.setVerdict(packetID, nfqueue.NfRepeat, h.outputMark)
+		h.setVerdict(packetID, nfqueue.NfRepeat, h.outputMark, existingMark)
 	case ActionReject:
 		if packet.protocol == uint8(unix.IPPROTO_TCP) {
-			h.setVerdict(packetID, nfqueue.NfRepeat, h.resetMark)
+			h.setVerdict(packetID, nfqueue.NfRepeat, h.resetMark, existingMark)
 		} else {
-			h.setVerdict(packetID, nfqueue.NfAccept, 0)
+			h.setVerdict(packetID, nfqueue.NfAccept, 0, existingMark)
 		}
 	case ActionDrop:
-		h.setVerdict(packetID, nfqueue.NfDrop, 0)
+		h.setVerdict(packetID, nfqueue.NfDrop, 0, existingMark)
 	default:
-		h.setVerdict(packetID, nfqueue.NfAccept, 0)
+		h.setVerdict(packetID, nfqueue.NfAccept, 0, existingMark)
 	}
 
 	return 0
